@@ -42,14 +42,29 @@ func listenerOwner(ctx context.Context, port int) string {
 func processName(pid uint32) string {
 	h, err := syscall.OpenProcess(0x1000, false, pid) // PROCESS_QUERY_LIMITED_INFORMATION
 	if err != nil {
-		return "进程名不可用"
+		return snapshotProcessName(pid, err)
 	}
 	defer syscall.CloseHandle(h)
 	buf := make([]uint16, 32768)
 	size := uint32(len(buf))
-	ok, _, _ := syscall.NewLazyDLL("kernel32.dll").NewProc("QueryFullProcessImageNameW").Call(uintptr(h), 0, uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&size)))
+	ok, _, queryErr := syscall.NewLazyDLL("kernel32.dll").NewProc("QueryFullProcessImageNameW").Call(uintptr(h), 0, uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&size)))
 	if ok == 0 {
-		return "进程名不可用"
+		return snapshotProcessName(pid, queryErr)
 	}
 	return filepath.Base(syscall.UTF16ToString(buf[:size]))
+}
+
+// Toolhelp supplies the executable basename without opening the target process.
+func snapshotProcessName(pid uint32, queryErr error) string {
+	snap, err := syscall.CreateToolhelp32Snapshot(syscall.TH32CS_SNAPPROCESS, 0)
+	if err == nil {
+		defer syscall.CloseHandle(snap)
+		entry := syscall.ProcessEntry32{Size: uint32(unsafe.Sizeof(syscall.ProcessEntry32{}))}
+		for err = syscall.Process32First(snap, &entry); err == nil; err = syscall.Process32Next(snap, &entry) {
+			if entry.ProcessID == pid {
+				return syscall.UTF16ToString(entry.ExeFile[:]) + "（进程快照）"
+			}
+		}
+	}
+	return fmt.Sprintf("进程名不可用（进程查询 %v，快照 %v）", queryErr, err)
 }

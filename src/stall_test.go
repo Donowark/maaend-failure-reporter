@@ -30,7 +30,7 @@ func TestRecoveryAfterHeaderTimeout(t *testing.T) {
 						w.Write([]byte("{"))
 						w.(http.Flusher).Flush()
 					}
-					if scenario == "recovers" && n == 3 {
+					if scenario == "recovers" && n == 2 {
 						select {
 						case <-r.Context().Done():
 							return
@@ -58,7 +58,7 @@ func TestRecoveryAfterHeaderTimeout(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), budget)
 			defer cancel()
 			s, err := fetchWithClient(ctx, serverPort(t, srv), c)
-			expected := int32(3)
+			expected := int32(2)
 			if scenario == "404" || scenario == "deadline" {
 				expected = 1
 			}

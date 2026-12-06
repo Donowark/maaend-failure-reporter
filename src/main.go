@@ -66,7 +66,7 @@ type Failure struct {
 	ID, Name string
 }
 
-const version = "0.3.2"
+const version = "0.3.3"
 const overallTimeout = 100 * time.Second
 
 type apiClient struct {
@@ -77,10 +77,11 @@ type apiClient struct {
 	metadataPath    string
 	probeTimeout    time.Duration
 	recoveryTimeout time.Duration
+	deferOnStall    bool
 }
 
 func newAPIClient() *apiClient {
-	return &apiClient{timeout: 10 * time.Second, attempts: 3, delay: time.Second, probeTimeout: 3 * time.Second, recoveryTimeout: 40 * time.Second}
+	return &apiClient{timeout: 10 * time.Second, attempts: 3, delay: time.Second, probeTimeout: 3 * time.Second, recoveryTimeout: 62 * time.Second}
 }
 func transientError(err error) bool {
 	var status httpStatusError
@@ -137,6 +138,9 @@ func (c *apiClient) getJSON(ctx context.Context, port int, path string, out any)
 		}
 		if errors.Is(err, context.DeadlineExceeded) && trace.awaitingFirstByte() {
 			err = &headerTimeout{err}
+			if path == "maa/state" {
+				retry = false
+			}
 		}
 		result := "成功"
 		if err != nil {
@@ -170,9 +174,11 @@ func fetchWithClient(ctx context.Context, port int, client *apiClient) (Snapshot
 	var s Snapshot
 	// Acquire fresh statuses before asking for optional task names/configuration.
 	if err := client.getJSON(ctx, port, "maa/state", &s.States); err != nil {
-		client.probeService(ctx, port)
-		var stalled *headerTimeout
-		if errors.As(err, &stalled) && ctx.Err() == nil && client.recoveryTimeout > 0 {
+		allStalled := client.probeService(ctx, port)
+		if isHeaderTimeout(err) && ctx.Err() == nil && client.deferOnStall && allStalled {
+			return s, fmt.Errorf("%w：%w", errDeferOnStall, err)
+		}
+		if isHeaderTimeout(err) && ctx.Err() == nil && client.recoveryTimeout > 0 {
 			client.diagnostics = append(client.diagnostics, fmt.Sprintf("探测结束，重新读取实时状态；本次最多等待 %s。", client.recoveryTimeout))
 			recovered := States{}
 			err = client.singleJSON(ctx, port, "maa/state", &recovered, client.recoveryTimeout)
@@ -433,6 +439,7 @@ func execute() int {
 	out := flag.String("output-dir", "", "覆盖报告目录；默认使用 Windows 实际桌面路径")
 	check := flag.Bool("check", false, "检查接口并输出列表 ID 与权限诊断")
 	afterRun := flag.Bool("after-run", false, "用于最后一项且关闭「等待退出」的自定义程序；等待指定列表完成再导出")
+	deferOnStall := flag.Bool("defer-on-stall", false, "仅用于列表最后一项；多个接口均等待首字节超时时允许 MaaEnd 继续，由后台完成本轮报告")
 	strict := flag.Bool("strict", false, "检测或写入失败时返回非零退出码；默认记录异常后退出 0，让 MaaEnd 继续")
 	flag.Parse()
 	if *port < 1 || *port > 65535 {
@@ -447,6 +454,10 @@ func execute() int {
 		fmt.Fprintln(os.Stderr, "--after-run 需要 --instance，且不能与 --check 同时使用")
 		return 2
 	}
+	if *deferOnStall && (*check || *strict || *afterRun || strings.TrimSpace(*instance) == "") {
+		fmt.Fprintln(os.Stderr, "--defer-on-stall 需要指定 --instance，且不能与 --check、--strict 或 --after-run 合用")
+		return 2
+	}
 	dir := *out
 	var err error
 	if dir == "" {
@@ -455,13 +466,20 @@ func execute() int {
 	ctx, cancel := context.WithTimeout(context.Background(), overallTimeout)
 	defer cancel()
 	client := newAPIClient()
+	client.deferOnStall = *deferOnStall
 	mode := "即时导出"
+	if *deferOnStall {
+		mode = "即时导出（阻塞时转后台）"
+	}
 	if *afterRun {
 		mode = "任务结束后导出 (--after-run)"
 	} else if *check {
 		mode = "兼容性检查 (--check)"
 	}
 	client.diagnostics = append(client.diagnostics, fmt.Sprintf("启动时间：%s；模式：%s；列表参数：%q；目标：127.0.0.1:%d", time.Now().Format(time.RFC3339Nano), mode, *instance, *port))
+	if prior := os.Getenv(stallHistoryEnv); *afterRun && prior != "" {
+		client.diagnostics = append(client.diagnostics, "前台等待记录：\n"+prior)
+	}
 	if base := fallbackPath(); base != "" {
 		client.metadataPath = filepath.Join(base, fmt.Sprintf("metadata-%d.json", *port))
 	}
@@ -473,6 +491,14 @@ func execute() int {
 			s, err = client.fetchAfterRun(ctx, *port, *instance)
 		} else {
 			s, err = fetchWithClient(ctx, *port, client)
+			if errors.Is(err, errDeferOnStall) {
+				if launchErr := startAfterStall(*port, *instance, dir, client.diagnostics); launchErr == nil {
+					fmt.Println("已启动后台导出器，最终结果见本轮 TXT。")
+					return 0
+				} else {
+					err = fmt.Errorf("%w；后台进程启动失败：%v", err, launchErr)
+				}
+			}
 			var stalled *headerTimeout
 			if !*check && errors.As(err, &stalled) {
 				client.diagnostics = append(client.diagnostics, "即时导出等待响应首字节超时。如需整轮结果，请将导出器放到最后一项、关闭「等待退出」，并添加 --instance \"实际列表名\" --after-run。保持 MaaEnd 开启直到报告生成。")

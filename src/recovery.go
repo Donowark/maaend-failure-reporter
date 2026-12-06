@@ -75,9 +75,9 @@ func (c *apiClient) singleJSON(ctx context.Context, port int, path string, out a
 	return err
 }
 
-func (c *apiClient) probeHeartbeat(ctx context.Context, port int) {
+func (c *apiClient) probeHeartbeat(ctx context.Context, port int) error {
 	if ctx.Err() != nil {
-		return
+		return ctx.Err()
 	}
 	if owner := listenerOwner(ctx, port); owner != "" {
 		c.diagnostics = append(c.diagnostics, owner)
@@ -99,10 +99,11 @@ func (c *apiClient) probeHeartbeat(ctx context.Context, port int) {
 		result = "未取得有效心跳；结合上方 HTTP 阶段和监听 PID 核对主机日志。"
 	}
 	c.diagnostics = append(c.diagnostics, result)
+	return err
 }
 
-func (c *apiClient) probeService(ctx context.Context, port int) {
-	c.probeHeartbeat(ctx, port)
+func (c *apiClient) probeService(ctx context.Context, port int) bool {
+	heartbeatErr := c.probeHeartbeat(ctx, port)
 	// These probes classify a live-state failure; their data never replaces statuses.
 	var config Config
 	configErr := c.quickJSON(ctx, port, "config", &config)
@@ -113,6 +114,12 @@ func (c *apiClient) probeService(ctx context.Context, port int) {
 	} else {
 		c.diagnostics = append(c.diagnostics, "诊断：状态、配置和界面接口均失败；若 TCP 均已连接且请求已发送，更支持服务端整体无响应或连接到了错误实例。仅凭超时无法证明死锁。请提供同一时刻 mxu-tauri 日志及 MaaEnd/MXU 版本，核对 Web server listening 端口。")
 	}
+	return isHeaderTimeout(heartbeatErr) && isHeaderTimeout(configErr) && isHeaderTimeout(interfaceErr)
+}
+
+func isHeaderTimeout(err error) bool {
+	var timeout *headerTimeout
+	return errors.As(err, &timeout)
 }
 
 func validateConfig(c Config) error {
