@@ -1,1 +1,1 @@
-53f2d98feccab536888253bf9be27b66d393a627a870951c4bf3676425cd6dc8  MaaEndFailureReporter.exe
+c30cd96e7f8ba5aebbc3b9a656bfc7628ef0fde12c8878b8d0e9df74b223453f  MaaEndFailureReporter.exe

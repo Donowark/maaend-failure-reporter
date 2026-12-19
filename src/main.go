@@ -66,7 +66,7 @@ type Failure struct {
 	ID, Name string
 }
 
-const version = "0.3.3"
+const version = "0.3.4"
 const overallTimeout = 100 * time.Second
 
 type apiClient struct {
@@ -434,7 +434,7 @@ func writeReport(dir, kind, content string) (string, error) {
 	return path, nil
 }
 func execute() int {
-	port := flag.Int("port", 12701, "MXU 本机 Web 服务端口")
+	port := flag.Int("port", defaultPort, "MXU 本机 Web 服务端口")
 	instance := flag.String("instance", "", "任务列表名或 ID；默认选择唯一运行中的列表")
 	out := flag.String("output-dir", "", "覆盖报告目录；默认使用 Windows 实际桌面路径")
 	check := flag.Bool("check", false, "检查接口并输出列表 ID 与权限诊断")
@@ -476,9 +476,23 @@ func execute() int {
 	} else if *check {
 		mode = "兼容性检查 (--check)"
 	}
-	client.diagnostics = append(client.diagnostics, fmt.Sprintf("启动时间：%s；模式：%s；列表参数：%q；目标：127.0.0.1:%d", time.Now().Format(time.RFC3339Nano), mode, *instance, *port))
+	client.diagnostics = append(client.diagnostics, fmt.Sprintf("启动时间：%s；模式：%s；列表参数：%q；初始端口：127.0.0.1:%d", time.Now().Format(time.RFC3339Nano), mode, *instance, *port))
+	pinned := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "port" {
+			pinned = true
+		}
+	})
+	if pinned {
+		client.diagnostics = append(client.diagnostics, "已显式指定 --port，仅使用指定端口。")
+	} else if err == nil {
+		*port, err = client.launcherPort(ctx)
+	}
 	if prior := os.Getenv(stallHistoryEnv); *afterRun && prior != "" {
 		client.diagnostics = append(client.diagnostics, "前台等待记录：\n"+prior)
+	}
+	if err == nil {
+		client.diagnostics = append(client.diagnostics, fmt.Sprintf("实际读取目标：127.0.0.1:%d", *port))
 	}
 	if base := fallbackPath(); base != "" {
 		client.metadataPath = filepath.Join(base, fmt.Sprintf("metadata-%d.json", *port))
