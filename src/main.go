@@ -66,7 +66,7 @@ type Failure struct {
 	ID, Name string
 }
 
-const version = "0.4.0-beta.1"
+const version = "0.4.0-beta.2"
 const overallTimeout = 100 * time.Second
 
 type apiClient struct {
@@ -440,7 +440,7 @@ func execute() int {
 	check := flag.Bool("check", false, "检查接口并输出列表 ID 与权限诊断")
 	afterRun := flag.Bool("after-run", false, "用于最后一项且关闭「等待退出」的自定义程序；等待指定列表完成再导出")
 	deferOnStall := flag.Bool("defer-on-stall", false, "仅用于列表最后一项；多个接口均等待首字节超时时允许 MaaEnd 继续，由后台完成本轮报告")
-	exportLogs := flag.Bool("export-logs", false, "仅在所选列表有 failed 时通过 Windows 界面调用 MaaEnd 原生导出日志")
+	exportLogs := flag.Bool("export-logs", false, "检查并开启保存调试图像，仅在所选列表有 failed 时调用 MaaEnd 原生导出日志")
 	prepare := flag.Bool("prepare-debug", false, "运行任务前尝试开启保存调试图像，不导出日志")
 	strict := flag.Bool("strict", false, "检测或写入失败时返回非零退出码；默认记录异常后退出 0，让 MaaEnd 继续")
 	flag.Parse()
@@ -511,16 +511,16 @@ func execute() int {
 	kind := "失败任务"
 	if *prepare {
 		if err == nil {
-			err = nativeCommand(*port, true)()
+			err = nativeCommand(*port)(true)
 		}
 		if err == nil {
 			fmt.Println("已确认界面上的保存调试图像开关处于开启状态。")
 			return 0
 		}
 	} else if err == nil {
-		var export func() error
+		var native func(bool) error
 		if *exportLogs {
-			export = nativeCommand(*port, false)
+			native = nativeCommand(*port)
 		}
 		var s Snapshot
 		if *afterRun {
@@ -553,9 +553,9 @@ func execute() int {
 						err = errors.New("选定列表尚无后端运行状态，请在 MaaEnd 执行该列表后再导出")
 					} else {
 						content, err = report(s, i, st, time.Now())
-						if err == nil && export != nil {
+						if err == nil && native != nil {
 							var note string
-							note, nativeErr = exportIfFailed(st, export)
+							note, nativeErr = checkAndExport(st, native)
 							content += "\n" + note + "\n"
 						}
 					}

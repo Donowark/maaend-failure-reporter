@@ -262,43 +262,86 @@ func (p *panel) drawControl() (*comObject, error) {
 	if box.bottom <= box.top {
 		return nil, errors.New("无法定位保存调试图像标签")
 	}
-	return p.find("", buttonControl, func(el *comObject) bool {
+	var nearby []rect
+	button, err := p.find("", buttonControl, func(el *comObject) bool {
 		r := el.bounds()
-		w, h := r.right-r.left, r.bottom-r.top
-		mid := (r.top + r.bottom) / 2
-		return h >= 15 && h <= 120 && 10*w >= 17*h && 10*w <= 20*h && r.left > box.right && mid >= box.top && mid <= box.bottom+h/2
+		if len(nearby) < 6 && r.bottom > box.top-30 && r.top < box.bottom+60 && r.left > box.right {
+			nearby = append(nearby, r)
+		}
+		return drawCandidate(box, r)
 	})
+	if err != nil {
+		return nil, fmt.Errorf("无法唯一定位保存调试图像开关，标签 %v，右侧候选 %v（%w）", box, nearby, err)
+	}
+	return button, nil
 }
 
-func (p *panel) drawState(el *comObject) (bool, error) {
-	r := el.bounds()
+func (p *panel) readDraw(r rect) (drawSample, error) {
 	w, h := r.right-r.left, r.bottom-r.top
 	if h < 15 || w < h {
-		return false, errors.New("开关位置不可用")
+		return drawSample{}, errors.New("开关位置不可用")
 	}
 	x, y := r.left+w/2, r.top+h/2
 	dc, _, _ := user32.NewProc("GetDC").Call(0)
 	if dc == 0 {
-		return false, errors.New("无法读取开关颜色")
+		return drawSample{}, errors.New("无法读取开关颜色")
 	}
 	defer user32.NewProc("ReleaseDC").Call(0, dc)
 	getPixel := syscall.NewLazyDLL("gdi32.dll").NewProc("GetPixel")
+	hit := user32.NewProc("WindowFromPoint")
+	ancestor := user32.NewProc("GetAncestor")
 	read := func(x, y int32) uint32 {
 		xy := uintptr(uint32(x)) | uintptr(uint32(y))<<32
-		child, _, _ := user32.NewProc("WindowFromPoint").Call(xy)
-		root, _, _ := user32.NewProc("GetAncestor").Call(child, 2)
+		child, _, _ := hit.Call(xy)
+		root, _, _ := ancestor.Call(child, 2)
 		if root != p.hwnd {
 			return 0xffffffff
 		}
 		c, _, _ := getPixel.Call(dc, uintptr(x), uintptr(y))
 		return uint32(c)
 	}
-	// The gap between the two possible knob positions is the track color.
-	on, ok := switchState(read(r.left+h/2, y), read(r.right-h/2, y), read(x, r.top+h/4))
-	if !ok {
-		return false, errors.New("开关被遮挡或颜色不明确，未盲目切换，请保持窗口可见并使用浅色主题")
+	// Use three samples inside each possible knob center. The shared track
+	// sample is above the knob shadow and well inside the rounded outline.
+	sample := drawSample{box: r}
+	track := read(x, r.top+h/5)
+	for n, dy := range []int32{-h / 10, 0, h / 10} {
+		l, rgb := read(r.left+h/2, y+dy), read(r.right-h/2, y+dy)
+		if track > 0xffffff || l > 0xffffff || rgb > 0xffffff {
+			return drawSample{}, fmt.Errorf("开关 %v 被遮挡或无法读取，请保持窗口可见", r)
+		}
+		on, ok := switchState(l, rgb, track)
+		if !ok || (n > 0 && on != sample.on) {
+			return drawSample{}, fmt.Errorf("开关 %v 颜色不明确，左/右/底色 BGR %06x/%06x/%06x，请使用浅色主题", r, l, rgb, track)
+		}
+		sample.on = on
 	}
-	return on, nil
+	return sample, nil
+}
+
+func (p *panel) sampleDraw() (drawSample, error) {
+	el, err := p.drawControl()
+	if err != nil {
+		return drawSample{}, err
+	}
+	defer el.release()
+	return p.readDraw(el.bounds())
+}
+
+func (p *panel) enableDraw(expected rect) error {
+	el, err := p.drawControl()
+	if err != nil {
+		return err
+	}
+	defer el.release()
+	r := el.bounds()
+	if r != expected {
+		return errors.New("点击前开关位置发生变化")
+	}
+	state, err := p.readDraw(r)
+	if err != nil || state.on {
+		return err
+	}
+	return p.invoke(el)
 }
 
 func (p *panel) prepareDraw() error {
@@ -313,46 +356,33 @@ func (p *panel) prepareDraw() error {
 	defer dpi.Call(old)
 	if !p.hasText("保存调试图像") {
 		if err := p.press("设置"); err != nil {
-			return err
+			return fmt.Errorf("打开设置：%w", err)
 		}
-		// Wait for React's lazily mounted settings page.
-		defer func() { _ = p.press("返回工作区") }()
-		for !p.hasText("保存调试图像") {
-			select {
-			case <-p.ctx.Done():
-				return p.ctx.Err()
-			case <-time.After(200 * time.Millisecond):
+		defer func() {
+			if p.press("返回工作区") == nil {
+				// Let the settings page unmount before looking for the main export button.
+				time.Sleep(500 * time.Millisecond)
 			}
+		}()
+	}
+	ready, stop := context.WithTimeout(p.ctx, 4*time.Second)
+	defer stop()
+	for !p.hasText("保存调试图像") {
+		select {
+		case <-ready.Done():
+			return errors.New("设置页未加载保存调试图像标签")
+		case <-time.After(200 * time.Millisecond):
 		}
 	}
 	if err := p.press("调试"); err != nil {
-		return err
+		return fmt.Errorf("定位调试区域：%w", err)
 	}
-	time.Sleep(700 * time.Millisecond)
-	el, err := p.drawControl()
-	if err != nil {
-		return err
+	select {
+	case <-p.ctx.Done():
+		return p.ctx.Err()
+	case <-time.After(1100 * time.Millisecond):
 	}
-	defer el.release()
-	on, err := p.drawState(el)
-	if err != nil || on {
-		return err
-	}
-	time.Sleep(180 * time.Millisecond)
-	on, err = p.drawState(el)
-	if err != nil || on {
-		return err
-	}
-	if err = p.invoke(el); err != nil {
-		return err
-	}
-	time.Sleep(550 * time.Millisecond)
-	on, err = p.drawState(el)
-	if err != nil {
-		return err
-	}
-	if !on {
-		return errors.New("点击后未确认开启，未重复点击")
-	}
-	return nil
+	sampling, cancel := context.WithTimeout(p.ctx, 10*time.Second)
+	defer cancel()
+	return ensureDraw(sampling, 250*time.Millisecond, p.sampleDraw, p.enableDraw)
 }

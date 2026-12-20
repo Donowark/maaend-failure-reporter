@@ -38,15 +38,15 @@ func nativePID(table []byte, port int, name func(uint32) string) (uint32, error)
 }
 
 // The same process must own the port before reading statuses and when invoking UIA.
-func nativeCommand(port int, prepare bool) func() error {
+func nativeCommand(port int) func(bool) error {
 	pid, err := nativeOwner(port)
-	return func() error {
+	return func(prepare bool) error {
 		if err != nil {
 			return err
 		}
 		deadline := 90 * time.Second
 		if prepare {
-			deadline = 15 * time.Second
+			deadline = 20 * time.Second
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), deadline)
 		defer cancel()
@@ -102,11 +102,11 @@ func switchState(left, right, track uint32) (on, known bool) {
 	if track > 0xffffff || left > 0xffffff || right > 0xffffff || light(track) {
 		return false, false
 	}
-	if light(right) && left == track {
+	if light(right) && !light(left) && nearColor(left, track) {
 		return true, true
 	}
 	r, g, b := int(track&255), int((track>>8)&255), int(track>>16)
-	if light(left) && right == track && r >= 160 && r <= 235 && g >= r-5 && g <= r+15 && b >= g-5 && b <= g+25 {
+	if light(left) && !light(right) && nearColor(right, track) && r >= 160 && r <= 235 && g >= r-5 && g <= r+15 && b >= g-5 && b <= g+25 {
 		return false, true
 	}
 	return false, false
@@ -120,4 +120,83 @@ func modalClose(m, a, b rect) bool {
 		a.top > m.bottom && a.top-m.bottom < 10*h && a.left >= m.left &&
 		b.left >= a.right && b.left-a.right < h && b.right > b.left && b.top >= a.top-h/4 && b.top <= a.top+h/4 &&
 		b.bottom >= a.bottom-h/4 && b.bottom <= a.bottom+h/4
+}
+
+// Do not let the debug switch mask failed tasks or prevent exporting existing files.
+func checkAndExport(st InstanceState, run func(bool) error) (string, error) {
+	prep := run(true)
+	note := "保存调试图像：界面开关已确认开启。仅能保存开启后产生的图像。"
+	if prep != nil {
+		note = "保存调试图像：未确认开启。" + prep.Error()
+	}
+	logs, exportErr := exportIfFailed(st, func() error { return run(false) })
+	return note + "\n" + logs, errors.Join(prep, exportErr)
+}
+
+// Anti-aliasing and the knob shadow can shift the track by a few RGB levels.
+func nearColor(a, b uint32) bool {
+	for shift := 0; shift < 24; shift += 8 {
+		delta := int((a>>shift)&255) - int((b>>shift)&255)
+		if delta < -12 || delta > 12 {
+			return false
+		}
+	}
+	return true
+}
+
+type drawSample struct {
+	box rect
+	on  bool
+}
+
+func drawCandidate(label, button rect) bool {
+	w, h := button.right-button.left, button.bottom-button.top
+	mid := (button.top + button.bottom) / 2
+	return label.bottom > label.top && label.right > label.left &&
+		h >= 15 && h <= 120 && 10*w >= 16*h && 10*w <= 21*h &&
+		button.left > label.right && mid >= label.top-h/4 && mid <= label.bottom+h
+}
+
+// Require a settled row and a consistent state. After a single Invoke, only
+// observe. A slow transition must never cause a second click that turns it off.
+func ensureDraw(ctx context.Context, interval time.Duration, read func() (drawSample, error), enable func(rect) error) error {
+	var prev drawSample
+	var last string
+	stable, attempts := 0, 0
+	clicked := false
+	for {
+		if ctx.Err() != nil {
+			return fmt.Errorf("开关检查超时（采样 %d 次，已发出开启操作 %t），最后观察：%s", attempts, clicked, last)
+		}
+		attempts++
+		sample, err := read()
+		if err != nil {
+			stable = 0
+			last = err.Error()
+		} else {
+			if prev == sample {
+				stable++
+			} else {
+				stable = 1
+			}
+			prev = sample
+			last = fmt.Sprintf("位置 %v，开启 %t，连续稳定 %d 次", sample.box, sample.on, stable)
+			if stable >= 3 && ctx.Err() == nil {
+				if sample.on {
+					return nil
+				}
+				if !clicked {
+					if err := enable(sample.box); err != nil {
+						return fmt.Errorf("开关操作未确认，未重复点击：%w", err)
+					}
+					clicked = true
+					stable = 0
+				}
+			}
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(interval):
+		}
+	}
 }

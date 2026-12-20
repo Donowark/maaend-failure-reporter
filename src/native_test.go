@@ -129,3 +129,128 @@ func TestDrawAndModalGuards(t *testing.T) {
 		t.Fatal("dialog close geometry")
 	}
 }
+
+func TestWaitForSettledSwitchAndVerifyOnce(t *testing.T) {
+	fixed := rect{1515, 815, 1568, 844}
+	moving := rect{1515, 830, 1568, 859}
+	// Simulate a lazy panel, a moving row, a stale element and delayed activation.
+	off := drawSample{fixed, false}
+	on := drawSample{fixed, true}
+	frames := []drawSample{{}, {moving, false}, off, {}, off, off, off, off, off, off, {}, on, on, on}
+	i, clicks := 0, 0
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	err := ensureDraw(ctx, 0, func() (drawSample, error) {
+		if i >= len(frames) {
+			t.Fatal("missed confirmation")
+		}
+		f := frames[i]
+		i++
+		if f.box == (rect{}) {
+			return f, errors.New("not ready")
+		}
+		return f, nil
+	}, func(box rect) error {
+		clicks++
+		if i != 7 || box != fixed {
+			t.Fatalf("click at %d on %v", i, box)
+		}
+		return nil
+	})
+	if err != nil || clicks != 1 || i != len(frames) {
+		t.Fatal(err, clicks, i)
+	}
+}
+
+func TestDrawDoesNotToggleOnOrUnknown(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		active, unreadable bool
+		clicks             int
+	}{
+		{"already on", true, false, 0}, {"obscured", false, true, 0}, {"no visible effect", false, false, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			calls, clicks := 0, 0
+			err := ensureDraw(ctx, 0, func() (drawSample, error) {
+				calls++
+				if calls == 9 {
+					cancel()
+				}
+				if tc.unreadable {
+					return drawSample{}, errors.New("obscured")
+				}
+				return drawSample{rect{50, 60, 94, 84}, tc.active}, nil
+			}, func(rect) error { clicks++; return nil })
+			if clicks != tc.clicks || (err == nil) != tc.active {
+				t.Fatal(err, clicks)
+			}
+			if tc.unreadable && !strings.Contains(err.Error(), "obscured") {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestDrawDetectionTolerance(t *testing.T) {
+	label := rect{781, 810, 898, 830}
+	if !drawCandidate(label, rect{1515, 815, 1568, 844}) {
+		t.Fatal("missed matching switch")
+	}
+	for _, wrong := range []rect{{1515, 725, 1568, 754}, {1515, 905, 1568, 934}, {1515, 815, 1640, 844}, {500, 815, 553, 844}} {
+		if drawCandidate(label, wrong) {
+			t.Fatal("wrong row or control", wrong)
+		}
+	}
+	if on, ok := switchState(0xffffff, 0xe2d9d2, 0xddd4cd); on || !ok {
+		t.Fatal("shadowed off track")
+	}
+	if on, ok := switchState(0x508900, 0xffffff, 0x4c8600); !on || !ok {
+		t.Fatal("shadowed on track")
+	}
+	if _, ok := switchState(0xffffff, 0x508900, 0xe2d9d2); ok {
+		t.Fatal("mixed transition frame")
+	}
+}
+
+func TestCombinedChecksAndConditionalExport(t *testing.T) {
+	for _, tc := range []struct {
+		name                      string
+		failed, drawFail, logFail bool
+	}{
+		{"healthy", false, false, false}, {"draw failure", false, true, false},
+		{"failed", true, false, false}, {"preserve existing logs", true, true, false},
+		{"ZIP failed", true, false, true}, {"both failed", true, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := InstanceState{Run: &RunState{Statuses: map[string]string{"a": "succeeded"}}}
+			if tc.failed {
+				st.Run.Statuses = map[string]string{"a": "failed", "b": "failed"}
+			}
+			var steps string
+			note, err := checkAndExport(st, func(prepare bool) error {
+				if prepare {
+					steps += "D"
+					if tc.drawFail {
+						return errors.New("draw-error")
+					}
+				} else {
+					steps += "L"
+					if tc.logFail {
+						return errors.New("zip-error")
+					}
+				}
+				return nil
+			})
+			want := "D"
+			if tc.failed {
+				want += "L"
+			}
+			if steps != want || (err != nil) != (tc.drawFail || tc.logFail) || strings.Contains(note, "draw-error") != tc.drawFail || strings.Contains(note, "zip-error") != tc.logFail {
+				t.Fatal(steps, note, err)
+			}
+		})
+	}
+}
