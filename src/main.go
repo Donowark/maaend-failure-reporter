@@ -66,7 +66,7 @@ type Failure struct {
 	ID, Name string
 }
 
-const version = "0.3.4"
+const version = "0.4.0-beta.1"
 const overallTimeout = 100 * time.Second
 
 type apiClient struct {
@@ -440,6 +440,8 @@ func execute() int {
 	check := flag.Bool("check", false, "检查接口并输出列表 ID 与权限诊断")
 	afterRun := flag.Bool("after-run", false, "用于最后一项且关闭「等待退出」的自定义程序；等待指定列表完成再导出")
 	deferOnStall := flag.Bool("defer-on-stall", false, "仅用于列表最后一项；多个接口均等待首字节超时时允许 MaaEnd 继续，由后台完成本轮报告")
+	exportLogs := flag.Bool("export-logs", false, "仅在所选列表有 failed 时通过 Windows 界面调用 MaaEnd 原生导出日志")
+	prepare := flag.Bool("prepare-debug", false, "运行任务前尝试开启保存调试图像，不导出日志")
 	strict := flag.Bool("strict", false, "检测或写入失败时返回非零退出码；默认记录异常后退出 0，让 MaaEnd 继续")
 	flag.Parse()
 	if *port < 1 || *port > 65535 {
@@ -448,6 +450,10 @@ func execute() int {
 	}
 	if flag.NArg() != 0 {
 		fmt.Fprintln(os.Stderr, "存在未识别的参数；含空格的列表名须加引号")
+		return 2
+	}
+	if (*prepare && (*exportLogs || *check || *afterRun || *deferOnStall || *instance != "")) || (*check && *exportLogs) {
+		fmt.Fprintln(os.Stderr, "--prepare-debug 需单独运行，可配合 --port、--strict、--output-dir。--check 不允许导出日志。")
 		return 2
 	}
 	if *afterRun && (*check || strings.TrimSpace(*instance) == "") {
@@ -468,6 +474,9 @@ func execute() int {
 	client := newAPIClient()
 	client.deferOnStall = *deferOnStall
 	mode := "即时导出"
+	if *prepare {
+		mode = "准备调试图像"
+	}
 	if *deferOnStall {
 		mode = "即时导出（阻塞时转后台）"
 	}
@@ -498,15 +507,28 @@ func execute() int {
 		client.metadataPath = filepath.Join(base, fmt.Sprintf("metadata-%d.json", *port))
 	}
 	var content string
+	var nativeErr error
 	kind := "失败任务"
-	if err == nil {
+	if *prepare {
+		if err == nil {
+			err = nativeCommand(*port, true)()
+		}
+		if err == nil {
+			fmt.Println("已确认界面上的保存调试图像开关处于开启状态。")
+			return 0
+		}
+	} else if err == nil {
+		var export func() error
+		if *exportLogs {
+			export = nativeCommand(*port, false)
+		}
 		var s Snapshot
 		if *afterRun {
 			s, err = client.fetchAfterRun(ctx, *port, *instance)
 		} else {
 			s, err = fetchWithClient(ctx, *port, client)
 			if errors.Is(err, errDeferOnStall) {
-				if launchErr := startAfterStall(*port, *instance, dir, client.diagnostics); launchErr == nil {
+				if launchErr := startAfterStall(*port, *instance, dir, client.diagnostics, *exportLogs); launchErr == nil {
 					fmt.Println("已启动后台导出器，最终结果见本轮 TXT。")
 					return 0
 				} else {
@@ -531,12 +553,20 @@ func execute() int {
 						err = errors.New("选定列表尚无后端运行状态，请在 MaaEnd 执行该列表后再导出")
 					} else {
 						content, err = report(s, i, st, time.Now())
+						if err == nil && export != nil {
+							var note string
+							note, nativeErr = exportIfFailed(st, export)
+							content += "\n" + note + "\n"
+						}
 					}
 				}
 			}
 		}
 	}
-	if err != nil {
+	if *prepare {
+		kind = "调试图像异常"
+		content = fmt.Sprintf("未确认保存调试图像已开启。请手动检查设置 → 调试 → 保存调试图像。\n原因：%v\n", err)
+	} else if err != nil {
 		kind = "导出异常"
 		content = fmt.Sprintf("MaaEnd 失败任务导出未完成\n时间：%s\n原因：%s\n\n未将识别失败当成零个失败任务。\n请确认 MaaEnd 已启动，设置中的 Web 服务已启用、端口与 --port 相符，以及当前 MXU 支持 /api/maa/state 中的逐任务状态。\n执行 --check 可查看列表 ID；使用 --instance 指定目标列表。\n默认不会阻止后续 MaaEnd 任务；修复后重新导出。\n", time.Now().Format(time.RFC3339), err)
 		if *afterRun {
@@ -563,7 +593,7 @@ func execute() int {
 	if path != "" {
 		fmt.Println("报告已保存：", path)
 	}
-	if *strict && (originalErr != nil || writeErr != nil) {
+	if *strict && (originalErr != nil || writeErr != nil || nativeErr != nil) {
 		return 1
 	}
 	return 0
