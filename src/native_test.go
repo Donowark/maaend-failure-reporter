@@ -108,22 +108,7 @@ func TestNativePortOwner(t *testing.T) {
 		}
 	}
 }
-func TestDrawAndModalGuards(t *testing.T) {
-	const off = 0xe1d8d1
-	const on = 0x508900
-	const white = 0xffffff
-	for _, tc := range []struct {
-		l, r, b       uint32
-		active, known bool
-	}{
-		{on, white, on, true, true}, {white, off, off, false, true},
-		{white, white, off, false, false}, {white, on, on, false, false},
-		{0xffffffff, off, off, false, false}, {off, off, off, false, false},
-	} {
-		if active, known := switchState(tc.l, tc.r, tc.b); active != tc.active || known != tc.known {
-			t.Fatal(tc)
-		}
-	}
+func TestModalGuards(t *testing.T) {
 	m, a := rect{300, 250, 400, 270}, rect{460, 350, 540, 390}
 	if !modalClose(m, a, rect{548, 350, 615, 390}) || modalClose(m, a, rect{1550, 0, 1600, 32}) {
 		t.Fatal("dialog close geometry")
@@ -204,15 +189,7 @@ func TestDrawDetectionTolerance(t *testing.T) {
 			t.Fatal("wrong row or control", wrong)
 		}
 	}
-	if on, ok := switchState(0xffffff, 0xe2d9d2, 0xddd4cd); on || !ok {
-		t.Fatal("shadowed off track")
-	}
-	if on, ok := switchState(0x508900, 0xffffff, 0x4c8600); !on || !ok {
-		t.Fatal("shadowed on track")
-	}
-	if _, ok := switchState(0xffffff, 0x508900, 0xe2d9d2); ok {
-		t.Fatal("mixed transition frame")
-	}
+
 }
 
 func TestCombinedChecksAndConditionalExport(t *testing.T) {

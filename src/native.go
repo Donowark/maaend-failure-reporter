@@ -95,23 +95,6 @@ func exportFromPanel(ctx context.Context, p exportPanel, interval time.Duration)
 	}
 }
 
-// Sample the white knob and surrounding track on the stock light theme.
-// Ambiguous colors (including transition frames) must never trigger a toggle.
-func switchState(left, right, track uint32) (on, known bool) {
-	light := func(c uint32) bool { return c <= 0xffffff && c&255 >= 247 && (c>>8)&255 >= 247 && c>>16 >= 247 }
-	if track > 0xffffff || left > 0xffffff || right > 0xffffff || light(track) {
-		return false, false
-	}
-	if light(right) && !light(left) && nearColor(left, track) {
-		return true, true
-	}
-	r, g, b := int(track&255), int((track>>8)&255), int(track>>16)
-	if light(left) && !light(right) && nearColor(right, track) && r >= 160 && r <= 235 && g >= r-5 && g <= r+15 && b >= g-5 && b <= g+25 {
-		return false, true
-	}
-	return false, false
-}
-
 type rect struct{ left, top, right, bottom int32 }
 
 func modalClose(m, a, b rect) bool {
@@ -131,17 +114,6 @@ func checkAndExport(st InstanceState, run func(bool) error) (string, error) {
 	}
 	logs, exportErr := exportIfFailed(st, func() error { return run(false) })
 	return note + "\n" + logs, errors.Join(prep, exportErr)
-}
-
-// Anti-aliasing and the knob shadow can shift the track by a few RGB levels.
-func nearColor(a, b uint32) bool {
-	for shift := 0; shift < 24; shift += 8 {
-		delta := int((a>>shift)&255) - int((b>>shift)&255)
-		if delta < -12 || delta > 12 {
-			return false
-		}
-	}
-	return true
 }
 
 type drawSample struct {

@@ -116,6 +116,8 @@ const (
 	textControl   = 50020
 )
 
+var errControlMissing = errors.New("找不到控件")
+
 // Find by exact accessible name. An empty name requests all controls of a type.
 // On success the caller owns one reference. Never pick the first ambiguous match.
 func (p *panel) find(name string, kind int32, accept func(*comObject) bool) (*comObject, error) {
@@ -176,7 +178,7 @@ func (p *panel) find(name string, kind int32, accept func(*comObject) bool) (*co
 		result = item
 	}
 	if result == nil {
-		return nil, fmt.Errorf("找不到控件「%s」，请使用简体中文桌面端并显示运行日志面板", name)
+		return nil, fmt.Errorf("%w「%s」，请检查简体中文桌面端窗口是否可见", errControlMissing, name)
 	}
 	return result, nil
 }
@@ -276,55 +278,13 @@ func (p *panel) drawControl() (*comObject, error) {
 	return button, nil
 }
 
-func (p *panel) readDraw(r rect) (drawSample, error) {
-	w, h := r.right-r.left, r.bottom-r.top
-	if h < 15 || w < h {
-		return drawSample{}, errors.New("开关位置不可用")
-	}
-	x, y := r.left+w/2, r.top+h/2
-	dc, _, _ := user32.NewProc("GetDC").Call(0)
-	if dc == 0 {
-		return drawSample{}, errors.New("无法读取开关颜色")
-	}
-	defer user32.NewProc("ReleaseDC").Call(0, dc)
-	getPixel := syscall.NewLazyDLL("gdi32.dll").NewProc("GetPixel")
-	hit := user32.NewProc("WindowFromPoint")
-	ancestor := user32.NewProc("GetAncestor")
-	read := func(x, y int32) uint32 {
-		xy := uintptr(uint32(x)) | uintptr(uint32(y))<<32
-		child, _, _ := hit.Call(xy)
-		root, _, _ := ancestor.Call(child, 2)
-		if root != p.hwnd {
-			return 0xffffffff
-		}
-		c, _, _ := getPixel.Call(dc, uintptr(x), uintptr(y))
-		return uint32(c)
-	}
-	// Use three samples inside each possible knob center. The shared track
-	// sample is above the knob shadow and well inside the rounded outline.
-	sample := drawSample{box: r}
-	track := read(x, r.top+h/5)
-	for n, dy := range []int32{-h / 10, 0, h / 10} {
-		l, rgb := read(r.left+h/2, y+dy), read(r.right-h/2, y+dy)
-		if track > 0xffffff || l > 0xffffff || rgb > 0xffffff {
-			return drawSample{}, fmt.Errorf("开关 %v 被遮挡或无法读取，请保持窗口可见", r)
-		}
-		on, ok := switchState(l, rgb, track)
-		if !ok || (n > 0 && on != sample.on) {
-			return drawSample{}, fmt.Errorf("开关 %v 颜色不明确，左/右/底色 BGR %06x/%06x/%06x，请使用浅色主题", r, l, rgb, track)
-		}
-		sample.on = on
-	}
-	return sample, nil
-}
-
 func (p *panel) sampleDraw() (drawSample, error) {
 	el, err := p.drawControl()
 	if err != nil {
 		return drawSample{}, err
 	}
 	defer el.release()
-	return p.readDraw(el.bounds())
+	return p.readDraw(el, el.bounds())
 }
 
 func (p *panel) enableDraw(expected rect) error {
@@ -337,11 +297,51 @@ func (p *panel) enableDraw(expected rect) error {
 	if r != expected {
 		return errors.New("点击前开关位置发生变化")
 	}
-	state, err := p.readDraw(r)
+	state, err := p.readDraw(el, r)
 	if err != nil || state.on {
 		return err
 	}
 	return p.invoke(el)
+}
+
+// Match the sidebar by accessible name and the current window, not a
+// screenshot coordinate. The debug section heading is not a navigation button.
+func (p *panel) navigate(name string) error {
+	ctx, cancel := context.WithTimeout(p.ctx, 4*time.Second)
+	defer cancel()
+	return waitNav(ctx, 200*time.Millisecond, func() (func() error, error) {
+		win := p.root.bounds()
+		el, err := p.find(name, buttonControl, func(b *comObject) bool {
+			return navCandidate(name, win, b.bounds())
+		})
+		if errors.Is(err, errControlMissing) {
+			// Some WebView2 builds expose the caption as a separate text node.
+			label, e := p.find(name, textControl, func(t *comObject) bool {
+				return navCandidate(name, win, t.bounds())
+			})
+			if e == nil {
+				box := label.bounds()
+				label.release()
+				el, err = p.find("", buttonControl, func(b *comObject) bool {
+					r := b.bounds()
+					return navCandidate(name, win, r) && enclosesCaption(r, box)
+				})
+				if err != nil {
+					err = fmt.Errorf("无法唯一确定「%s」文字所属按钮：%w", name, err)
+				}
+			}
+		}
+		if err != nil {
+			return nil, err
+		}
+		return func() error {
+			defer el.release()
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return p.invoke(el)
+		}, nil
+	})
 }
 
 func (p *panel) prepareDraw() error {
@@ -355,7 +355,7 @@ func (p *panel) prepareDraw() error {
 	}
 	defer dpi.Call(old)
 	if !p.hasText("保存调试图像") {
-		if err := p.press("设置"); err != nil {
+		if err := p.navigate("设置"); err != nil {
 			return fmt.Errorf("打开设置：%w", err)
 		}
 		defer func() {
@@ -365,16 +365,7 @@ func (p *panel) prepareDraw() error {
 			}
 		}()
 	}
-	ready, stop := context.WithTimeout(p.ctx, 4*time.Second)
-	defer stop()
-	for !p.hasText("保存调试图像") {
-		select {
-		case <-ready.Done():
-			return errors.New("设置页未加载保存调试图像标签")
-		case <-time.After(200 * time.Millisecond):
-		}
-	}
-	if err := p.press("调试"); err != nil {
+	if err := p.navigate("调试"); err != nil {
 		return fmt.Errorf("定位调试区域：%w", err)
 	}
 	select {

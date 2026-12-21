@@ -66,7 +66,7 @@ type Failure struct {
 	ID, Name string
 }
 
-const version = "0.4.0-beta.2"
+const version = "0.4.0-beta.3"
 const overallTimeout = 100 * time.Second
 
 type apiClient struct {
