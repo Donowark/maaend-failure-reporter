@@ -66,7 +66,7 @@ type Failure struct {
 	ID, Name string
 }
 
-const version = "0.4.0-beta.3"
+const version = "0.4.0-beta.4"
 const overallTimeout = 100 * time.Second
 
 type apiClient struct {
@@ -165,7 +165,7 @@ func (c *apiClient) getJSON(ctx context.Context, port int, path string, out any)
 	return fmt.Errorf("本机接口 /api/%s 请求失败（累计耗时 %s）：%w", path, time.Since(started).Round(time.Millisecond), lastErr)
 }
 func (c *apiClient) diagnosticReport() string {
-	return fmt.Sprintf("\n请求诊断（程序 v%s）\n常规读取超时：%s；常规读取最多尝试：%d 次；重试间隔：%s；整体期限：%s\n%s\n", version, c.timeout, c.attempts, c.delay, overallTimeout, strings.Join(c.diagnostics, "\n"))
+	return fmt.Sprintf("\n请求诊断（程序 v%s）\n常规读取超时：%s；常规读取最多尝试：%d 次；重试间隔：%s；接口读取期限：%s\n%s\n", version, c.timeout, c.attempts, c.delay, overallTimeout, strings.Join(c.diagnostics, "\n"))
 }
 func fetch(ctx context.Context, port int) (Snapshot, error) {
 	return fetchWithClient(ctx, port, newAPIClient())
@@ -511,14 +511,14 @@ func execute() int {
 	kind := "失败任务"
 	if *prepare {
 		if err == nil {
-			err = nativeCommand(*port)(true)
+			_, err = nativeCommand(*port)(false)
 		}
 		if err == nil {
 			fmt.Println("已确认界面上的保存调试图像开关处于开启状态。")
 			return 0
 		}
 	} else if err == nil {
-		var native func(bool) error
+		var native func(bool) (string, error)
 		if *exportLogs {
 			native = nativeCommand(*port)
 		}

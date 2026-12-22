@@ -8,20 +8,26 @@ import (
 	"time"
 )
 
-// Only called after report has validated every status in the selected instance.
-func exportIfFailed(st InstanceState, export func() error) (string, error) {
+// Call only after report has validated the selected instance. Never trigger
+// native export for a healthy list, even if another instance has failures.
+func checkAndExport(st InstanceState, run func(bool) (string, error)) (string, error) {
+	failed := false
 	if st.Run != nil {
 		for _, status := range st.Run.Statuses {
-			if status != "failed" {
-				continue
+			if status == "failed" {
+				failed = true
+				break
 			}
-			if err := export(); err != nil {
-				return "MaaEnd 原生日志未确认导出，请检查 debug_exports 或手动导出。原因：" + err.Error(), err
-			}
-			return "MaaEnd 已显示「日志已导出」。请查看 MaaEnd 数据目录下的 debug_exports（可能有多个 ZIP 分卷）。", nil
 		}
 	}
-	return "未检测到失败任务，已跳过原生日志导出。", nil
+	note, err := run(failed)
+	if err != nil && note == "" {
+		note = "原生界面操作失败：" + err.Error()
+	}
+	if !failed {
+		note += "\n未检测到失败任务，已跳过原生日志导出。"
+	}
+	return note, err
 }
 
 func nativePID(table []byte, port int, name func(uint32) string) (uint32, error) {
@@ -37,45 +43,31 @@ func nativePID(table []byte, port int, name func(uint32) string) (uint32, error)
 	return 0, errors.New("端口不属于已知的 MaaEnd/MXU 进程")
 }
 
-// The same process must own the port before reading statuses and when invoking UIA.
-func nativeCommand(port int) func(bool) error {
-	pid, err := nativeOwner(port)
-	return func(prepare bool) error {
-		if err != nil {
-			return err
-		}
-		deadline := 90 * time.Second
-		if prepare {
-			deadline = 20 * time.Second
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), deadline)
-		defer cancel()
-		done := make(chan error, 1)
-		go func() { done <- runNative(ctx, pid, port, prepare) }()
-		select {
-		case e := <-done:
-			return e
-		case <-ctx.Done():
-			return fmt.Errorf("界面操作超过 %s，未重复点击", deadline)
-		}
-	}
-}
-
 type exportPanel interface {
 	hasText(string) bool
 	press(string) error
 	dismissSuccess()
 }
 
-func exportFromPanel(ctx context.Context, p exportPanel, interval time.Duration) error {
+func exportFromPanel(ctx context.Context, p exportPanel, interval time.Duration, s *nativeSession, root string, pathErr error) error {
 	for _, text := range []string{"正在导出日志...", "日志已导出", "导出日志失败"} {
 		if p.hasText(text) {
 			return errors.New("已有导出弹窗，请先关闭")
 		}
 	}
-	if err := p.press("导出日志"); err != nil {
-		return err
+	var watch *exportWatch
+	if pathErr == nil {
+		watch, pathErr = watchExports(root)
 	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	s.events <- nativeEvent{stage: "click", watch: watch, err: pathErr}
+	if err := p.press("导出日志"); err != nil {
+		return fmt.Errorf("导出按钮调用未确认：%w", err)
+	}
+	s.send("invoked", nil)
+	busy := false
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -84,9 +76,14 @@ func exportFromPanel(ctx context.Context, p exportPanel, interval time.Duration)
 			return ctx.Err()
 		case <-ticker.C:
 			if p.hasText("日志已导出") {
+				s.send("success", nil)
 				// Only dismiss the success modal, never an unrelated or ambiguous button.
 				p.dismissSuccess()
 				return nil
+			}
+			if !busy && p.hasText("正在导出日志...") {
+				busy = true
+				s.send("busy", nil)
 			}
 			if p.hasText("导出日志失败") {
 				return errors.New("MaaEnd 提示导出日志失败，请查看弹窗")
@@ -103,17 +100,6 @@ func modalClose(m, a, b rect) bool {
 		a.top > m.bottom && a.top-m.bottom < 10*h && a.left >= m.left &&
 		b.left >= a.right && b.left-a.right < h && b.right > b.left && b.top >= a.top-h/4 && b.top <= a.top+h/4 &&
 		b.bottom >= a.bottom-h/4 && b.bottom <= a.bottom+h/4
-}
-
-// Do not let the debug switch mask failed tasks or prevent exporting existing files.
-func checkAndExport(st InstanceState, run func(bool) error) (string, error) {
-	prep := run(true)
-	note := "保存调试图像：界面开关已确认开启。仅能保存开启后产生的图像。"
-	if prep != nil {
-		note = "保存调试图像：未确认开启。" + prep.Error()
-	}
-	logs, exportErr := exportIfFailed(st, func() error { return run(false) })
-	return note + "\n" + logs, errors.Join(prep, exportErr)
 }
 
 type drawSample struct {

@@ -63,18 +63,26 @@ func (c *apiClient) launcherPort(ctx context.Context) (int, error) {
 }
 
 func processName(pid uint32) string {
-	h, err := syscall.OpenProcess(0x1000, false, pid) // PROCESS_QUERY_LIMITED_INFORMATION
+	path, err := processImagePath(pid)
 	if err != nil {
 		return snapshotProcessName(pid, err)
+	}
+	return filepath.Base(path)
+}
+
+func processImagePath(pid uint32) (string, error) {
+	h, err := syscall.OpenProcess(0x1000, false, pid) // PROCESS_QUERY_LIMITED_INFORMATION
+	if err != nil {
+		return "", err
 	}
 	defer syscall.CloseHandle(h)
 	buf := make([]uint16, 32768)
 	size := uint32(len(buf))
 	ok, _, queryErr := syscall.NewLazyDLL("kernel32.dll").NewProc("QueryFullProcessImageNameW").Call(uintptr(h), 0, uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&size)))
 	if ok == 0 {
-		return snapshotProcessName(pid, queryErr)
+		return "", queryErr
 	}
-	return filepath.Base(syscall.UTF16ToString(buf[:size]))
+	return syscall.UTF16ToString(buf[:size]), nil
 }
 
 // Toolhelp supplies the executable basename without opening the target process.

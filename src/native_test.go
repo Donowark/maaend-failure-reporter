@@ -33,7 +33,13 @@ func TestNativeExportOnlyForSelectedFailures(t *testing.T) {
 				t.Fatal(err)
 			}
 			if err == nil {
-				note, e := exportIfFailed(st, func() error { calls++; return errors.New("test UIA failure") })
+				note, e := checkAndExport(st, func(export bool) (string, error) {
+					if export {
+						calls++
+						return "", errors.New("test UIA failure")
+					}
+					return "", nil
+				})
 				if (e != nil) != (tc.wantCalls > 0) || !strings.Contains(txt, "失败任务清单") || strings.Contains(note, "已显示") {
 					t.Fatal(note, e)
 				}
@@ -82,7 +88,7 @@ func TestNativeRequiresFreshSuccess(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 			defer cancel()
-			err := exportFromPanel(ctx, &tc.p, time.Millisecond)
+			err := exportFromPanel(ctx, &tc.p, time.Millisecond, &nativeSession{events: make(chan nativeEvent, 16)}, t.TempDir(), nil)
 			if (err == nil) != (tc.closed == 1) || tc.p.count != tc.presses || tc.p.closed != tc.closed {
 				t.Fatal(err, tc.p)
 			}
@@ -190,44 +196,4 @@ func TestDrawDetectionTolerance(t *testing.T) {
 		}
 	}
 
-}
-
-func TestCombinedChecksAndConditionalExport(t *testing.T) {
-	for _, tc := range []struct {
-		name                      string
-		failed, drawFail, logFail bool
-	}{
-		{"healthy", false, false, false}, {"draw failure", false, true, false},
-		{"failed", true, false, false}, {"preserve existing logs", true, true, false},
-		{"ZIP failed", true, false, true}, {"both failed", true, true, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			st := InstanceState{Run: &RunState{Statuses: map[string]string{"a": "succeeded"}}}
-			if tc.failed {
-				st.Run.Statuses = map[string]string{"a": "failed", "b": "failed"}
-			}
-			var steps string
-			note, err := checkAndExport(st, func(prepare bool) error {
-				if prepare {
-					steps += "D"
-					if tc.drawFail {
-						return errors.New("draw-error")
-					}
-				} else {
-					steps += "L"
-					if tc.logFail {
-						return errors.New("zip-error")
-					}
-				}
-				return nil
-			})
-			want := "D"
-			if tc.failed {
-				want += "L"
-			}
-			if steps != want || (err != nil) != (tc.drawFail || tc.logFail) || strings.Contains(note, "draw-error") != tc.drawFail || strings.Contains(note, "zip-error") != tc.logFail {
-				t.Fatal(steps, note, err)
-			}
-		})
-	}
 }

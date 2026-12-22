@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"syscall"
@@ -79,7 +80,7 @@ type panel struct {
 	uia, root *comObject
 }
 
-func runNative(ctx context.Context, pid uint32, port int, prepare bool) error {
+func runNative(ctx context.Context, pid uint32, port int, s *nativeSession) error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	hwnd, err := mainWindow(pid)
@@ -105,10 +106,7 @@ func runNative(ctx context.Context, pid uint32, port int, prepare bool) error {
 		return fmt.Errorf("无法访问 MaaEnd 窗口 0x%x", hr)
 	}
 	defer p.root.release()
-	if prepare {
-		return p.prepareDraw()
-	}
-	return exportFromPanel(ctx, &p, 550*time.Millisecond)
+	return p.debugSession(s)
 }
 
 const (
@@ -193,6 +191,23 @@ func (p *panel) hasText(name string) bool {
 }
 
 func (p *panel) press(name string) error {
+	if name == "导出日志" {
+		ctx, cancel := context.WithTimeout(p.ctx, 4*time.Second)
+		defer cancel()
+		return waitNav(ctx, 200*time.Millisecond, func() (func() error, error) {
+			b, err := p.find(name, buttonControl, nil)
+			if err != nil {
+				return nil, err
+			}
+			return func() error {
+				defer b.release()
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				return p.invoke(b)
+			}, nil
+		})
+	}
 	el, err := p.find(name, buttonControl, nil)
 	if err != nil {
 		return err
@@ -344,7 +359,27 @@ func (p *panel) navigate(name string) error {
 	})
 }
 
-func (p *panel) prepareDraw() error {
+func (p *panel) debugSession(s *nativeSession) error {
+	// Stay on the debug page until the native export ends. The main panel
+	// may have its log toolbar hidden, or may be showing run history.
+	opened := false
+	drawErr := p.prepareDraw(&opened, s)
+	s.send("draw", drawErr)
+	if s.wantExport {
+		image, pathErr := processImagePath(p.pid)
+		root := filepath.Join(filepath.Dir(image), "debug_exports")
+		// A failed switch check must not suppress an export of existing logs.
+		if err := exportFromPanel(p.ctx, p, 550*time.Millisecond, s, root, pathErr); err != nil {
+			return err
+		}
+	}
+	if opened {
+		_ = p.press("返回工作区")
+	}
+	return nil
+}
+
+func (p *panel) prepareDraw(opened *bool, s *nativeSession) error {
 	dpi := user32.NewProc("SetThreadDpiAwarenessContext")
 	if dpi.Find() != nil {
 		return errors.New("无法核对 Windows 缩放比例")
@@ -358,16 +393,13 @@ func (p *panel) prepareDraw() error {
 		if err := p.navigate("设置"); err != nil {
 			return fmt.Errorf("打开设置：%w", err)
 		}
-		defer func() {
-			if p.press("返回工作区") == nil {
-				// Let the settings page unmount before looking for the main export button.
-				time.Sleep(500 * time.Millisecond)
-			}
-		}()
+		*opened = true
+		s.send("settings", nil)
 	}
 	if err := p.navigate("调试"); err != nil {
 		return fmt.Errorf("定位调试区域：%w", err)
 	}
+	s.send("debug", nil)
 	select {
 	case <-p.ctx.Done():
 		return p.ctx.Err()
