@@ -1,2 +1,4 @@
-MaaEndFailureReporter.exe
+*.exe
 *.zip
+*.log
+Issue-*/
