@@ -9,8 +9,8 @@ using System.Text;
 using System.Threading;
 using System.Web.Script.Serialization;
 using System.Reflection;
-[assembly:AssemblyVersion("0.5.0.3")]
-[assembly:AssemblyInformationalVersion("0.5.0")]
+[assembly:AssemblyVersion("0.6.0.0")]
+[assembly:AssemblyInformationalVersion("0.6.0")]
 [assembly:AssemblyTitle("MaaEnd Failure Reporter")]
 
 partial class Host {
@@ -102,7 +102,7 @@ class Live {public bool? is_running{get;set;} public Run task_run_state{get;set;
 class Run {public Dictionary<string,string> statuses{get;set;} public Dictionary<string,string> mappings{get;set;} public long[] pending_task_ids{get;set;}}
 
 class Program {
-    public const string Version="0.5.0";
+    public const string Version="0.6.0";
     public static string Here=AppDomain.CurrentDomain.BaseDirectory;
     static string[] args;
     static bool Has(string k){return args.Contains(k);}

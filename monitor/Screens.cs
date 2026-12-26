@@ -75,7 +75,7 @@ class Screens {
         }catch(Exception e){Error=e.Message;Program.Note("窗口采集 "+Error);}
         finally{if(camera!=null)camera.Dispose();}
     }
-    public void Dump(Failure f,string folder,bool after){
+    public void Dump(TaskRecord f,string folder,bool after){
         var frames=new List<Shot>();
         Bitmap v=null;
         string ver=Path.Combine(folder,"MaaEnd-debug.png");

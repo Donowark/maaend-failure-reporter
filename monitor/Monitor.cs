@@ -4,13 +4,14 @@ using System.IO;
 using System.Linq;
 using System.Threading;
 
-class Failure {
+class TaskRecord {
     public string Id,Name,Prefix,Software,Game,Node,Reason,Missing,Options,Log;
     public long Number;
-    public int Position,Completed;
+    public int Position;
+    public readonly EssenceCounts Counts=new EssenceCounts();
     public bool After;
     public DateTime Seen,Start,End;
-    public Failure(long n,Job job,int pos,DateTime now){
+    public TaskRecord(long n,Job job,int pos,DateTime now){
         Number=n;Id=job.id;Name=job.taskName??"Unknown";Position=pos;Seen=now;
         Prefix=pos.ToString("00")+"-"+n;
         Options=Summary(job);
@@ -36,9 +37,10 @@ class Tracker {
     public long[] Queue;
     readonly Dictionary<long,string> map=new Dictionary<long,string>();
     readonly HashSet<string> seen=new HashSet<string>();
-    public readonly List<Failure> Failed=new List<Failure>();
+    public readonly List<TaskRecord> Failed=new List<TaskRecord>();
+    public readonly Dictionary<long,TaskRecord> SucceededEssence=new Dictionary<long,TaskRecord>();
     public Tracker(ListInfo list){List=list;}
-    public bool Poll(Live st,DateTime now,Action<Failure> notice){
+    public bool Poll(Live st,DateTime now,Action<TaskRecord> notice){
         Run run=st.task_run_state;
         if(run==null||run.statuses==null||run.mappings==null||run.pending_task_ids==null||run.pending_task_ids.Length==0){
             if(st.is_running==false&&Queue!=null)return false;
@@ -59,10 +61,19 @@ class Tracker {
         }
         foreach(long n in Queue){
             string id,status;
-            if(!map.TryGetValue(n,out id)||!run.statuses.TryGetValue(id,out status)||status!="failed"||!seen.Add(id))continue;
+            if(!map.TryGetValue(n,out id)||!run.statuses.TryGetValue(id,out status)||seen.Contains(id))continue;
+            if(status=="succeeded"||status=="success"){
+                if(!SucceededEssence.ContainsKey(n)){
+                    int index=List.tasks.FindIndex(t=>t.id==id&&t.taskName=="AutoEssence");
+                    if(index>=0)SucceededEssence.Add(n,new TaskRecord(n,List.tasks[index],index+1,now));
+                }
+                continue;
+            }
+            SucceededEssence.Remove(n);
+            if(status!="failed"||!seen.Add(id))continue;
             int pos=List.tasks.FindIndex(t=>t.id==id);
             Job job=pos<0?new Job{id=id,taskName="Unknown"}:List.tasks[pos];
-            var f=new Failure(n,job,pos+1,now);Failed.Add(f);notice(f);
+            var f=new TaskRecord(n,job,pos+1,now);Failed.Add(f);notice(f);
         }
         // A rejected submission is marked failed before it can receive a framework ID.
         foreach(var pair in run.statuses){
@@ -70,7 +81,7 @@ class Tracker {
             int pos=List.tasks.FindIndex(j=>j.id==pair.Key);
             if(pos<0)continue;
             seen.Add(pair.Key);
-            var missing=new Failure(0,List.tasks[pos],pos+1,now);
+            var missing=new TaskRecord(0,List.tasks[pos],pos+1,now);
             Failed.Add(missing);notice(missing);
         }
         return st.is_running!=false;
@@ -88,7 +99,7 @@ static class MonitorLoop {
                 var start=DateTime.Now;
                 var evidence=new Evidence(host.Root,root,start);
                 Tracker tracker=null;
-                var pending=new List<Failure>();
+                var pending=new List<TaskRecord>();
                 int errors=0;
                 try{
                     camera.Start();ready.Set();
@@ -129,10 +140,10 @@ static class MonitorLoop {
                         if(pending.Count>0)Thread.Sleep(1700);
                         foreach(var f in pending)evidence.TryScreens(camera,f,true);
                         camera.Stop();
-                        if(tracker!=null&&tracker.Failed.Count>0){
-                            evidence.EnsureFolder();
-                            evidence.Finish(tracker.Failed);
-                            Program.Note("材料生成 "+evidence.Folder);
+                        if(tracker!=null&&(tracker.Failed.Count>0||tracker.SucceededEssence.Count>0)){
+                            if(tracker.Failed.Count>0)evidence.EnsureFolder();
+                            evidence.Finish(tracker.Failed,tracker.SucceededEssence.Values.ToList());
+                            Program.Note(evidence.Folder==null?"监控结束，无失败材料":"材料生成 "+evidence.Folder);
                         }else Program.Note("监控结束，未观察到已映射的失败任务");
                     }finally{done.Set();}
                 }

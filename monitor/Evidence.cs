@@ -13,7 +13,7 @@ class Evidence {
     public string Folder;
     readonly string app,debug,root;
     Dictionary<string,string> zh=new Dictionary<string,string>();
-    string OptionText(Failure f){
+    string OptionText(TaskRecord f){
         return Regex.Replace(Regex.Replace(f.Options,@"[^\w.，、（）「」 +\-]",""),@"(?:WL|VF)[A-Za-z0-9_]+",m=>{
             string name;return zh.TryGetValue("global.region."+m.Value.Substring(2),out name)?Token(name):m.Value;
         });
@@ -40,7 +40,7 @@ class Evidence {
     void Warn(string msg){
         warnings.Add(msg);Program.Note(msg);
     }
-    public void TryScreens(Screens cam,Failure f,bool after){
+    public void TryScreens(Screens cam,TaskRecord f,bool after){
         try{cam.Dump(f,Folder,after);}catch(Exception ex){Warn(f.Prefix+" 软件截图 "+ex.Message);}
     }
     static DateTime TimeOf(string name){
@@ -51,7 +51,7 @@ class Evidence {
         int ms;if(dot>20&&Int32.TryParse(s.Substring(20,dot-20),out ms)&&ms>=0&&ms<1000)t=t.AddMilliseconds(ms);
         return t;
     }
-    public void Vision(Failure f){
+    public void Vision(TaskRecord f){
         try{
             string v=Path.Combine(debug,"vision");
             if(!Directory.Exists(v))return;
@@ -97,7 +97,7 @@ class Evidence {
     static readonly Regex result=new Regex(@"""reason"":""([A-Za-z_]+)""",RegexOptions.Compiled);
     static readonly Regex endNode=new Regex(@"_([A-Za-z0-9_.@-]+)\.png$",RegexOptions.Compiled);
     static string Token(string s){return Regex.Replace(s??"", @"[^A-Za-z0-9_.\u3400-\u9fff +-]","");}
-    void Game(Failure f,string name){
+    void Game(TaskRecord f,string name){
         if(Path.GetFileName(name)!=name||!Regex.IsMatch(name,@"^[0-9.\-]+_[a-zA-Z0-9_.@\-]+\.png$"))return;
         var time=TimeOf(name);
         if(time<f.Start.AddSeconds(-1)||time>f.End.AddSeconds(1))return;
@@ -113,11 +113,11 @@ class Evidence {
             Screens.Save(b,Path.Combine(Folder,save));f.Game=save;
         }
     }
-    void Extract(ZipArchive zip,List<Failure> failed){
+    void Extract(ZipArchive zip,List<TaskRecord> failed,List<TaskRecord> successes){
         var sources=Directory.EnumerateFiles(debug,"maafw*.log*").Where(p=>Regex.IsMatch(Path.GetFileName(p),@"^maafw(?:\.bak\.[0-9.\-]+)?\.log(?:\.gz)?$")&&Rotation(p)>since)
             .OrderBy(Rotation).ThenBy(p=>p).ToArray();
-        var wanted=failed.Where(f=>f.Number>0).ToDictionary(f=>f.Number);
-        Failure current=null;StreamWriter writer=null;
+        var wanted=failed.Concat(successes).Where(f=>f.Number>0).ToDictionary(f=>f.Number);
+        TaskRecord current=null;StreamWriter writer=null;
         string shot=null;
         try{
             foreach(var file in sources){
@@ -128,17 +128,23 @@ class Evidence {
                     while((line=input.ReadLine())!=null){
                         bool isTask=line.Contains("Tasker::run_task] task ");
                         if(isTask){
-                            long n;Failure f;DateTime t=Stamp(line);
+                            long n;TaskRecord f;DateTime t=Stamp(line);
                             if(t>=since&&long.TryParse(taskId.Match(line).Groups[1].Value,out n)&&wanted.TryGetValue(n,out f)&&t<=f.Seen.AddSeconds(3)){
-                                if(current==null&&line.Contains("task start:")){
+                                if(line.Contains("task start:")&&current!=f){
+                                    // A missed end must not swallow the next queued task.
+                                    if(writer!=null){writer.Dispose();writer=null;}
+                                    current=null;
+                                    if(f.Name=="AutoEssence"&&!line.Contains(@"""entry"":""AutoEssence"))continue;
                                     current=f;f.Start=t;shot=null;
-                                    writer=new StreamWriter(zip.CreateEntry("task-"+f.Prefix+"-maafw.log",CompressionLevel.Optimal).Open(),new UTF8Encoding(false),65536);
+                                    if(failed.Contains(f))writer=new StreamWriter(zip.CreateEntry("task-"+f.Prefix+"-maafw.log",CompressionLevel.Optimal).Open(),new UTF8Encoding(false),65536);
                                 }else if(current==f&&line.Contains("task end:")){
-                                    writer.WriteLine(Clean(line));writer.Dispose();writer=null;
+                                    bool include=writer!=null;
+                                    if(include){writer.WriteLine(Clean(line));writer.Dispose();writer=null;}
                                     f.End=t;f.Reason=result.Match(line).Groups[1].Value;
-                                    f.Log="task-"+f.Prefix+"-maafw.log";
+                                    f.Counts.Verified=true;
+                                    if(include)f.Log="task-"+f.Prefix+"-maafw.log";
                                     wanted.Remove(n);current=null;
-                                    if(shot!=null){
+                                    if(include&&shot!=null){
                                         f.Node=endNode.Match(shot).Groups[1].Value;
                                         try{Game(f,shot);}catch(Exception ex){Warn(f.Prefix+" 游戏图 "+ex.Message);}
                                     }
@@ -148,8 +154,9 @@ class Evidence {
                             }
                         }
                         if(current==null)continue;
+                        if(current.Name=="AutoEssence"&&line.Contains("PipelineTask node done"))current.Counts.Observe(line,current.Number);
+                        if(writer==null)continue;
                         if(line.Contains("save on error to ")&&line.TrimEnd().EndsWith(".png"))shot=Path.GetFileName(line.TrimEnd());
-                        if(line.Contains("PipelineTask node done")&&line.Contains("\"completed\":true,\"name\":\"AutoEssenceOnSuccess\""))current.Completed++;
                         writer.WriteLine(Clean(line));
                     }
                 }
@@ -157,25 +164,28 @@ class Evidence {
         }finally{if(writer!=null)writer.Dispose();}
         foreach(var f in wanted.Values)Warn(f.Prefix+" 未找到完整的同轮起止记录");
     }
-    void WriteZip(List<Failure> fails){
+    void WriteZip(List<TaskRecord> fails,List<TaskRecord> successes){
         string name="MaaEnd-logs-"+Token(version)+"-"+since.AddSeconds(2).ToString("yyyyMMdd-HHmmss")+"-failed.zip";
         string temp=Path.Combine(Folder,name+".partial");
         using(var stream=new FileStream(temp,FileMode.CreateNew,FileAccess.Write))
         using(var zip=new ZipArchive(stream,ZipArchiveMode.Create)){
-            Extract(zip,fails);
+            Extract(zip,fails,successes);
             using(var w=new StreamWriter(zip.CreateEntry("README.txt").Open(),Encoding.UTF8)){
                 w.WriteLine("MaaEnd "+version+" / Reporter "+Program.Version+" / "+since.ToString("zzz"));
                 w.WriteLine("从本机 debug 下的实时和轮转日志按框架任务 ID 提取，已尝试脱敏。请在分享前复核。");
-                foreach(var f in fails)w.WriteLine("{0} {1} {2} {3} {4} {5} {6}",f.Prefix,Token(f.Name),f.Log??"日志不完整",f.Start,f.End,f.Reason,f.Node);
+                foreach(var f in fails){
+                    w.WriteLine("{0} {1} {2} {3} {4} {5} {6}",f.Prefix,Token(f.Name),f.Log??"日志不完整",f.Start,f.End,f.Reason,f.Node);
+                    if(f.Name=="AutoEssence")w.WriteLine(f.Counts.Summary());
+                }
             }
         }
         if(fails.Any(f=>f.Log!=null)){File.Move(temp,Path.Combine(Folder,name));zipName=name;}
         else File.Delete(temp);
     }
-    static string Label(Failure f){
-        return (f.Name=="AutoEssence"?"基质刷取":f.Name=="GiftOperator"?"赠送干员礼物":Token(f.Name))+(f.Number>0?"（"+f.Number+"）":"（未分配运行 ID）");
+    static string Label(TaskRecord f){
+        return (f.Name=="AutoEssence"?"基质刷取":f.Name=="GiftOperator"?"赠送干员礼物":f.Name=="ResourceRecycleStation"?"资源回收站":Token(f.Name))+(f.Number>0?"（"+f.Number+"）":"（未分配运行 ID）");
     }
-    public void Draft(List<Failure> fails){
+    public void Draft(List<TaskRecord> fails){
         var b=new StringBuilder();
         b.AppendLine("### 客户端类型\n\nMXU（Windows / macOS / Linux）\n");
         b.AppendLine("### 问题描述及复现步骤\n");
@@ -183,7 +193,7 @@ class Evidence {
         foreach(var f in fails){
             b.AppendLine("**第 "+f.Position+" 项 · "+Label(f)+"**\n");
             b.AppendLine(String.IsNullOrEmpty(f.Options)?"运行该任务。":OptionText(f)+"，运行该任务。");
-            if(f.Name=="AutoEssence"&&f.Log!=null)b.AppendLine("框架记录已完成 "+f.Completed+" 轮。");
+            if(f.Name=="AutoEssence")b.AppendLine(f.Counts.Summary().Replace("计数异常。","**计数异常**。"));
             string phase=f.End==DateTime.MinValue?"检测到失败，仍需核对框架日志":("结束，框架返回 "+Token(f.Reason));
             b.AppendLine("\n"+(f.End==DateTime.MinValue?f.Seen:f.End).ToString("yyyy-MM-dd HH:mm:ss")+" "+phase+"。"+(String.IsNullOrEmpty(f.Node)?"":"错误截图对应节点为 "+Token(f.Node)+"。")+"\n");
             if(f.Node=="AutoEssenceClickEssenceStartButton"&&f.Reason=="recognition_timeout")
@@ -191,7 +201,7 @@ class Evidence {
             if(f.Node=="GiftOperatorMoveFail")
                 b.AppendLine("呼唤干员后，程序尝试调整角色朝向，未找到可交互的对话入口。\n");
             if(f.Node=="AutoEssenceClickDiscardButton"&&f.Reason=="action_failed")
-                b.AppendLine("程序在放弃奖励操作中止，未能完成放弃确认。\n");
+                b.AppendLine("最后一次放弃奖励操作未等到预期界面，请核对是否已返回可激发状态。\n");
         }
         b.AppendLine("预期各项按配置完成。复现频率及触发条件尚未确认。\n\n### 日志文件\n");
         b.AppendLine(zipName==null?"尚无完整任务日志包，请先核对原生导出。":"["+zipName+"](./"+zipName+") 为本轮失败任务日志摘录。");
@@ -204,10 +214,38 @@ class Evidence {
         string tmp=dst+".tmp";File.WriteAllText(tmp,b.ToString(),new UTF8Encoding(false));
         if(File.Exists(dst))File.Replace(tmp,dst,null);else File.Move(tmp,dst);
     }
-    public void Finish(List<Failure> fails){
-        try{WriteZip(fails);}catch(Exception ex){Warn("日志提取失败 "+ex.Message);}
+    void WriteCounts(List<TaskRecord> fails,List<TaskRecord> successes){
+        var rows=fails.Concat(successes).Where(f=>f.Name=="AutoEssence").OrderBy(f=>f.Position).ToList();
+        if(rows.Count==0)return;
+        int alerts=rows.Count(f=>f.Counts.Mismatch);
+        if(Folder==null&&alerts==0)return;
+        var lines=new List<string>{
+            "基质刷取核对  "+since.AddSeconds(2).ToString("yyyy-MM-dd HH:mm:ss zzz"),
+            String.Format("共 {0} 项，计数异常 {1} 项，日志不完整 {2} 项。",rows.Count,alerts,rows.Count(f=>!f.Counts.Verified)),
+            "根据框架节点统计，无法验证实际掉落。计数异常不改变 MXU 状态。"
+        };
+        foreach(var f in rows){
+            lines.Add("");
+            lines.Add((f.Counts.Mismatch?"【计数异常】":"")+"第 "+f.Position+" 项（"+f.Number+"）  MXU "+(fails.Contains(f)?"失败":"成功")+"  "+OptionText(f));
+            lines.Add(f.Counts.Summary());
+        }
+        Directory.CreateDirectory(Folder??root);
+        string file=Folder==null?"MaaEnd_基质计数异常_"+since.AddSeconds(2).ToString("yyyyMMdd_HHmmss")+"_"+Guid.NewGuid().ToString("N").Substring(0,6)+".txt":"基质刷取核对.txt";
+        string path=Path.Combine(Folder??root,file);
+        File.WriteAllLines(path,lines,Encoding.UTF8);
+        if(alerts>0)Program.Note("基质计数异常 "+alerts+" 项，详见 "+path);
+    }
+    public void Finish(List<TaskRecord> fails,List<TaskRecord> successes=null){
+        successes=successes??new List<TaskRecord>();
+        try{
+            if(fails.Count>0)WriteZip(fails,successes);
+            else if(successes.Count>0)Extract(null,fails,successes);
+        }catch(Exception ex){Warn("日志提取失败 "+ex.Message);}
+        try{WriteCounts(fails,successes);}catch(Exception ex){Warn("基质计数写入失败 "+ex.Message);}
+        if(fails.Count==0)return;
         Draft(fails);
         var notes=new List<string>{"Issue.md 是草稿，GitHub 附件上传后需替换相对路径。游戏图仅遮挡常见 UID 区域。","软件截图按检测时间前后保存，优先引用失败后的第一帧。核对实际时间、版本及截图再提交。"};
+        foreach(var f in fails.Concat(successes).Where(x=>x.Name=="AutoEssence"&&x.Counts.Mismatch))notes.Add(f.Prefix+" "+f.Counts.Summary());
         foreach(var f in fails)notes.Add(f.Prefix+" "+f.Seen.ToString("O")+" "+f.Id+" "+(f.Software??f.Missing??"缺少软件截图")+" "+(f.Game??"缺少游戏图"));
         notes.AddRange(warnings);
         File.AppendAllLines(Path.Combine(Folder,"提交前检查.txt"),notes,Encoding.UTF8);

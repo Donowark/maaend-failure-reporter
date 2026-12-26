@@ -60,7 +60,7 @@ class SelfTest {
         var live=new Live{is_running=true,task_run_state=new Run{pending_task_ids=samples.Select(x=>200000000L+x).ToArray(),
             mappings=samples.ToDictionary(i=>(200000000+i).ToString(),i=>list.tasks[i-1].id),
             statuses=new Dictionary<string,string>{{jobs[0],"running"},{"unmapped","failed"}}}};
-        Action<Failure> save=f=>{ev.EnsureFolder();ev.Vision(f);ev.Draft(tr.Failed);};
+        Action<TaskRecord> save=f=>{ev.EnsureFolder();ev.Vision(f);ev.Draft(tr.Failed);};
         tr.Poll(live,DateTime.Now,save);
         Assert(tr.Failed.Count==0&&ev.Folder==null,"no output for running and unknown jobs");
         int index=0;
@@ -75,10 +75,56 @@ class SelfTest {
         live.task_run_state.pending_task_ids[0]++;
         Assert(!tr.Poll(live,DateTime.Now,save),"stop on queue change");
         ev.Finish(tr.Failed);Console.WriteLine(ev.Folder+" "+watch.Elapsed);
-        foreach(var f in tr.Failed)Console.WriteLine("{0} {1} {2} {3} {4}",f.Prefix,f.Game,f.Node,f.Completed,f.Reason);
+        foreach(var f in tr.Failed)Console.WriteLine("{0} {1} {2} {3} {4}",f.Prefix,f.Game,f.Node,f.Counts.Reported,f.Reason);
         Assert(tr.Failed.All(f=>f.Log!=null&&f.Game!=null),"four complete logs and game screenshots");
-        Assert(tr.Failed.Select(f=>f.Completed).SequenceEqual(new[]{0,0,6,6}),"round counts");
+        Assert(tr.Failed.Select(f=>f.Counts.Reported).SequenceEqual(new[]{0,0,6,6}),"round counts");
         Assert(tr.Failed.Select(f=>f.Node).SequenceEqual(new[]{"GiftOperatorMoveFail","AutoEssenceClickEssenceStartButton","AutoEssenceClickDiscardButton","AutoEssenceClickEssenceStartButton"}),"error nodes");
+    }
+    static void CountTests(){
+        var c=new EssenceCounts();
+        const string valid=@"PipelineTask node done [result={""completed"":true,""name"":""AutoEssenceChallengeEnter"",""node_id"":1}] [task_id_=100]";
+        c.Observe(valid,100); c.Observe(valid,100);
+        c.Observe(valid.Replace("true","false").Replace(":1}",":2}"),100);
+        c.Observe(valid.Replace(":1}",":3}"),101);
+        c.Observe(valid.Replace("PipelineTask node done","Node.Action.Succeeded").Replace(":1}",":4}"),100);
+        Assert(c.Entered==1&&!c.Mismatch&&!c.Summary().Contains("进入战斗"),"duplicates, foreign tasks, incomplete evidence");
+        c.Verified=true;
+        Assert(c.Mismatch&&c.Summary().Contains("未记录结束"),"battle interrupted");
+        var dir=Path.Combine(Path.GetTempPath(),"ReporterTests-"+Guid.NewGuid().ToString("N"));
+        var app=Path.Combine(dir,"app");var debug=Path.Combine(app,"debug");
+        Directory.CreateDirectory(debug);
+        try{
+            var tr=new Tracker(Host.Parse<ListInfo>(@"{""tasks"":[{""id"":""a"",""taskName"":""AutoEssence""}]}"));
+            var live=Host.Parse<Live>(@"{""is_running"":true,""task_run_state"":{""pending_task_ids"":[100],""mappings"":{""100"":""a""},""statuses"":{""a"":""succeeded""}}}");
+            var now=new DateTime(2025,1,1,1,0,0);
+            tr.Poll(live,now,f=>{throw new Exception("unexpected failure");});
+            tr.Poll(live,now,f=>{throw new Exception("unexpected failure");});
+            Assert(tr.SucceededEssence.Count==1&&tr.Failed.Count==0,"success tracked separately");
+            string prefix=@"[2025-01-01 01:00:00.000][Tasker::run_task] task ";
+            string start=prefix+@"start: [cb_detail={""entry"":""AutoEssenceSchedule"",""task_id"":100}]";
+            string end=prefix+@"end: [cb_detail={""reason"":""completed"",""task_id"":100}]";
+            string finish=valid.Replace("Enter","Finished").Replace(":1}",":2}");
+            string ok=valid.Replace("ChallengeEnter","OnSuccess").Replace(":1}",":3}");
+            string log=Path.Combine(debug,"maafw.log");
+            foreach(int extra in new[]{0,1}){
+                var dest=Path.Combine(dir,"test"+extra);
+                var ev=new Evidence(app,dest,now);
+                var row=new TaskRecord(100,tr.List.tasks[0],1,now);
+                File.WriteAllLines(log,new[]{start,valid,finish,ok,extra==1?ok.Replace(":3}",":4}"):"",end});
+                ev.Finish(tr.Failed,new List<TaskRecord>{row});
+                Assert(row.Counts.Verified&&row.Counts.Reported==1+extra&&row.Counts.Entered==1&&row.Counts.Finished==1,"count nodes for MXU success");
+                Assert(ev.Folder==null&&(extra==0?!Directory.Exists(dest):Directory.GetFiles(dest).Length==1&&File.ReadAllText(Directory.GetFiles(dest)[0]).Contains("可能重复计数")),"only warn on mismatch without creating an Issue");
+            }
+            var first=new TaskRecord(100,tr.List.tasks[0],1,now);
+            var second=new TaskRecord(101,tr.List.tasks[0],2,now);
+            File.WriteAllLines(log,new[]{start,valid,start.Replace("100","101"),valid.Replace("100","101"),end.Replace("100","101")});
+            new Evidence(app,Path.Combine(dir,"gap"),now).Finish(tr.Failed,new List<TaskRecord>{first,second});
+            Assert(!first.Counts.Verified&&second.Counts.Verified&&second.Counts.Entered==1,"missing end does not hide later tasks");
+            File.WriteAllLines(log,new[]{start,valid});
+            var missing=new TaskRecord(100,tr.List.tasks[0],1,now);
+            new Evidence(app,Path.Combine(dir,"partial"),now).Finish(tr.Failed,new List<TaskRecord>{missing});
+            Assert(!missing.Counts.Verified&&!missing.Counts.Mismatch,"no result on incomplete log");
+        }finally{Directory.Delete(dir,true);}
     }
     static void Integration(string dest){
         WindowCamera.SetThreadDpiAwarenessContext(new IntPtr(-4));
@@ -147,7 +193,7 @@ class SelfTest {
                 return 2;
             }
             if(args[0].StartsWith("--"))return Program.Main(args);
-            if(args[0]=="integration")Integration(args[1]);else if(args[0]=="camera")TestCamera();else if(args[0]=="replay")Replay(args[1],args[2],args[3]);else throw new ArgumentException(); return 0;}
+            if(args[0]=="counts")CountTests();else if(args[0]=="integration")Integration(args[1]);else if(args[0]=="camera")TestCamera();else if(args[0]=="replay")Replay(args[1],args[2],args[3]);else throw new ArgumentException(); return 0;}
         catch(Exception ex){Console.WriteLine(ex);return 1;}
     }
 }

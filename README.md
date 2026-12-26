@@ -1,12 +1,21 @@
-# MaaEnd Failure Reporter v0.5.0
+# MaaEnd Failure Reporter v0.6.0
 
 在 MaaEnd 列表中运行两个「自定义程序」任务，即可在本机保存失败任务的截图、日志和 GitHub Issue 草稿。仍可单独输出桌面 TXT。程序不会自动上传材料。
+
+## 基质刷取核对
+
+首项启用 `--watch` 后，监控进程在收尾时按本轮任务 ID 核对成功和失败的基质刷取任务。分别统计进入战斗（`AutoEssenceChallengeEnter`）、战斗结束（`AutoEssenceChallengeFinished`）和框架报成功（`AutoEssenceOnSuccess`）的已完成节点，同一任务内按节点 ID 去重。点击开启挑战不算进入战斗。
+
+- 三项次数不一致时标记「计数异常」。例如进入 3 次、结束 3 次、框架报成功 5 次，会提示可能重复计数。战斗中断、结算中断也可能造成差异。
+- 有失败任务时，Issue 目录中的 `基质刷取核对.txt` 汇总本轮已观测到的基质结果。失败项的计数也会写入 Issue.md 和失败日志包的 README.txt。成功项日志不加入失败包。
+- 没有失败任务但计数不一致时，仅在材料根目录生成 `MaaEnd_基质计数异常_*.txt`。不创建 Issue 目录，不触发原生日志导出。没有异常时不额外写报告。
+- 计数反映框架日志中的进度，无法验证实际掉落。找不到同轮起止记录时标注待核对，日志缺行或节点名称变更可能影响结果。桌面失败清单仍采用 MXU 状态。中途强制关机可能无法完成核对。
 
 ## 安装与升级
 
 1. 从 [GitHub Releases](https://github.com/Donowark/maaend-failure-reporter/releases/latest) 下载 Windows x64 发行包，完整解压到新目录，保留同目录的 `MaaEndFailureReporter.exe` 和 `ReporterCore.exe`。使用 Windows 11 x64、.NET Framework 4.8 和简体中文 MXU。
 2. 开启 MaaEnd 本地 Web 服务，保持主窗口已还原。游戏可以遮挡 MaaEnd。请勿将 MaaEnd 最小化或收到托盘。使用游戏前台控制模式时，请关闭可能遮挡游戏的桌面通知。
-3. 首尾两个自定义程序都选择新目录的 `MaaEndFailureReporter.exe`。两项均开启「等待退出」，关闭「通过 cmd 启动」和「已运行时跳过」。首项只等待监控就绪和调试准备完成，监控进程独立运行。若从 beta.2 升级并已使用下方参数，只要更新两个路径即可。
+3. 首尾两个自定义程序都选择新目录的 `MaaEndFailureReporter.exe`。两项均开启「等待退出」，关闭「通过 cmd 启动」和「已运行时跳过」。首项只等待监控就绪和调试准备完成，监控进程独立运行。若从 v0.5.0 升级并已使用下方参数，只要更新两个路径即可。
 
 | 位置 | 附加参数 |
 | --- | --- |
@@ -46,4 +55,4 @@ Set-Location ..
 .\monitor\Build.ps1
 ```
 
-`monitor\Build.ps1 -Test` 仅供开发回归使用，生成的 SelfTest.exe 不随发行包提供。发布包的 ReporterCore.exe 取自 v0.4.0 官方发行包，文件名已调整。启动器、监控与材料整理代码位于 monitor 目录。
+`monitor\Build.ps1 -Test` 仅供开发回归使用，构建后可运行 `.\SelfTest.exe counts` 验证计数与异常输出。生成的 SelfTest.exe 不随发行包提供。发布包的 ReporterCore.exe 取自 v0.4.0 官方发行包，文件名已调整。启动器、监控与材料整理代码位于 monitor 目录。
